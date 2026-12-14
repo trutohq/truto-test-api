@@ -14,8 +14,12 @@ const apiKeyService = new ApiKeyService(db)
 const oauthService = new OAuthService(db)
 
 // The mock OAuth provider authenticates its own callers (client credentials,
-// codes, tokens) and rate limits them itself.
+// codes, tokens) and rate limits them itself. Client registration
+// (/oauth/clients) is the exception: it takes an API key like the sandbox API.
 function isOAuthPath(path: string) {
+  if (path === '/oauth/clients' || path.startsWith('/oauth/clients/')) {
+    return false
+  }
   return path === '/oauth' || path.startsWith('/oauth/')
 }
 

@@ -1,10 +1,11 @@
 /**
- * Per-client test options, carried in the client_id itself so a Truto
- * integration's config alone can select them.
+ * Per-client test options. They are set when a client is registered
+ * (POST /oauth/clients, `options`), stored with the client, and also written
+ * into the client_id so a Truto integration config shows them:
  *
- *   <name>[__<option>]...
+ *   <name>[__<option>]...__<random suffix>
  *
- * `__` (two underscores) separates the name from the options. Options:
+ * Options:
  *
  *   ttl-N                  access token life in seconds (default 300, 1..31536000)
  *   fail-refresh-after-N   the refresh grant works N times per authorization,
@@ -13,13 +14,13 @@
  *                          that status
  *   token-429-every-N /    every Nth token endpoint call by this client
  *   token-500-every-N      (calls N, 2N, 3N, ...) answers that status
- *
- * Example: `myapp__ttl-120__fail-refresh-after-3`.
+ *   reuse-revokes          replaying a rotated refresh token revokes the
+ *                          whole authorization (RFC 9700 4.14.2)
  */
 
 export const DEFAULT_TTL_SECONDS = 300
 const MAX_TTL_SECONDS = 31536000
-const MAX_CLIENT_ID_LENGTH = 200
+const MAX_OPTIONS = 8
 
 export interface TokenFault {
   status: 429 | 500
@@ -31,6 +32,7 @@ export interface ClientOptions {
   ttlSeconds: number
   failRefreshAfter: number | null
   tokenFault: TokenFault | null
+  reuseRevokes: boolean
 }
 
 export type ParseResult =
@@ -42,26 +44,22 @@ function parseCount(value: string): number | null {
   return Number(value)
 }
 
-export function parseClientOptions(clientId: string): ParseResult {
-  if (!clientId) return { ok: false, error: 'client_id is required' }
-  if (clientId.length > MAX_CLIENT_ID_LENGTH) {
-    return { ok: false, error: 'client_id is too long' }
+export function parseOptionList(parts: string[]): ParseResult {
+  if (parts.length > MAX_OPTIONS) {
+    return { ok: false, error: `At most ${MAX_OPTIONS} options are allowed` }
   }
-  if (!/^[\x21-\x7e]+$/.test(clientId)) {
-    return { ok: false, error: 'client_id has characters that are not allowed' }
-  }
-
-  const [name, ...parts] = clientId.split('__')
-  if (!name) return { ok: false, error: 'client_id has no name before "__"' }
-
   const options: ClientOptions = {
     ttlSeconds: DEFAULT_TTL_SECONDS,
     failRefreshAfter: null,
     tokenFault: null,
+    reuseRevokes: false,
   }
   const seen = new Set<string>()
 
   for (const part of parts) {
+    if (typeof part !== 'string') {
+      return { ok: false, error: 'Each option must be a string' }
+    }
     let key: string
     let match: RegExpMatchArray | null
 
@@ -71,7 +69,7 @@ export function parseClientOptions(clientId: string): ParseResult {
       if (n === null || n < 1 || n > MAX_TTL_SECONDS) {
         return {
           ok: false,
-          error: `client_id option "${part}": ttl must be 1..${MAX_TTL_SECONDS} seconds`,
+          error: `Option "${part}": ttl must be 1..${MAX_TTL_SECONDS} seconds`,
         }
       }
       options.ttlSeconds = n
@@ -81,7 +79,7 @@ export function parseClientOptions(clientId: string): ParseResult {
       if (n === null) {
         return {
           ok: false,
-          error: `client_id option "${part}": N must be a whole number`,
+          error: `Option "${part}": N must be a whole number`,
         }
       }
       options.failRefreshAfter = n
@@ -91,26 +89,31 @@ export function parseClientOptions(clientId: string): ParseResult {
       if (match[2] !== undefined) {
         const n = parseCount(match[2])
         if (n === null || n < 1) {
-          return {
-            ok: false,
-            error: `client_id option "${part}": N must be 1 or more`,
-          }
+          return { ok: false, error: `Option "${part}": N must be 1 or more` }
         }
         every = n
       }
-      options.tokenFault = {
-        status: Number(match[1]) as 429 | 500,
-        every,
-      }
+      options.tokenFault = { status: Number(match[1]) as 429 | 500, every }
+    } else if (part === 'reuse-revokes') {
+      key = 'reuse-revokes'
+      options.reuseRevokes = true
     } else {
-      return { ok: false, error: `client_id option "${part}" is not known` }
+      return {
+        ok: false,
+        error: `Option "${part.slice(0, 60)}" is not known`,
+      }
     }
 
     if (seen.has(key)) {
-      return { ok: false, error: `client_id sets "${key}" more than once` }
+      return { ok: false, error: `Option "${key}" is set more than once` }
     }
     seen.add(key)
   }
 
   return { ok: true, options }
+}
+
+// Stored form: the option strings joined with `__`.
+export function parseStoredOptions(stored: string): ParseResult {
+  return parseOptionList(stored ? stored.split('__') : [])
 }

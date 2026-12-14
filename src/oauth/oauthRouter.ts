@@ -1,9 +1,16 @@
 import { Context, Hono } from 'hono'
+import { bodyLimit } from 'hono/body-limit'
+import { HTTPException } from 'hono/http-exception'
 import { createHash } from 'node:crypto'
 import db from '../config/database'
+import { User } from '../types'
 import { nowMs } from './clock'
-import { ClientOptions, parseClientOptions } from './clientOptions'
-import { OAuthService } from './oauthService'
+import {
+  ClientOptions,
+  parseOptionList,
+  parseStoredOptions,
+} from './clientOptions'
+import { OAuthClient, OAuthService } from './oauthService'
 import {
   errorCode,
   formatError,
@@ -15,30 +22,45 @@ import {
 } from './profiles'
 
 /**
- * Mock OAuth 2.0 authorization server. Mounted at /oauth and exempt from the
- * x-api-key middleware: callers prove themselves with client credentials,
- * codes and tokens instead.
+ * Mock OAuth 2.0 authorization server, mounted at /oauth.
  *
+ *   POST/GET /oauth/clients, DELETE /oauth/clients/<client_id>   (x-api-key)
  *   /oauth/<profile>/authorize|token|revoke|userinfo
  *   /oauth/<profile>/<tenant>/authorize|token|revoke|userinfo   (microsoft)
+ *
+ * Every client is registered against the organization of an API key. Only
+ * users of that organization can be signed in through it.
  */
 
-const router = new Hono()
+const router = new Hono<{ Variables: { user: User } }>()
 const service = new OAuthService(db)
 
-// Per client_id (or per token for userinfo), per second.
-const OAUTH_RATE_LIMIT = (() => {
-  const n = Number(process.env.OAUTH_RATE_LIMIT_PER_SECOND)
-  return Number.isInteger(n) && n > 0 ? n : 20
-})()
+function positiveIntEnv(name: string, fallback: number): number {
+  const n = Number(process.env[name])
+  return Number.isInteger(n) && n > 0 ? n : fallback
+}
 
+// Per client_id (or per token for userinfo), per second.
+const OAUTH_RATE_LIMIT = positiveIntEnv('OAUTH_RATE_LIMIT_PER_SECOND', 20)
+// Per caller IP, per second, over every /oauth route.
+const OAUTH_IP_RATE_LIMIT = positiveIntEnv('OAUTH_IP_RATE_LIMIT_PER_SECOND', 50)
+const MAX_BODY_BYTES = 64 * 1024
+
+const MAX_CLIENT_ID_LENGTH = 200
+const MAX_CLIENTS_PER_ORGANIZATION = 100
+const MAX_REDIRECT_URIS = 20
+const CLIENT_NAME = /^[A-Za-z0-9][A-Za-z0-9.-]{0,49}$/
 const PKCE_VALUE = /^[A-Za-z0-9\-._~]{43,128}$/
 const TENANT = /^[A-Za-z0-9._-]{1,100}$/
 const CONSENT_PAGE_USER_LIMIT = 200
 
 type Resolved = { profile: OAuthProfile; tenant: string | null }
 
-function plainError(c: Context, status: 400 | 404 | 429, description: string) {
+function plainError(
+  c: Context,
+  status: 400 | 404 | 413 | 429,
+  description: string,
+) {
   const error =
     status === 404
       ? 'not_found'
@@ -48,6 +70,42 @@ function plainError(c: Context, status: 400 | 404 | 429, description: string) {
   if (status === 429) c.header('Retry-After', '1')
   return c.json({ error, error_description: description }, status)
 }
+
+function rateLimited(key: string, limit = OAUTH_RATE_LIMIT): boolean {
+  return service.hitRateLimit(key, limit) === null
+}
+
+// The caller's IP: Cloudflare's cf-connecting-ip, else the socket address
+// (Bun passes its server as the Hono env).
+function callerIp(c: Context): string {
+  const cf = c.req.header('cf-connecting-ip')
+  if (cf) return cf.trim().slice(0, 64)
+  try {
+    const env = c.env as
+      | { requestIP?: (req: Request) => { address: string } | null }
+      | undefined
+    const address = env?.requestIP?.(c.req.raw)?.address
+    if (address) return address
+  } catch {
+    // No socket address available (for example in tests).
+  }
+  return 'unknown'
+}
+
+// Body size cap and per-IP rate limit for every /oauth route.
+router.use(
+  '*',
+  bodyLimit({
+    maxSize: MAX_BODY_BYTES,
+    onError: (c) => plainError(c, 413, 'The request body is too large'),
+  }),
+)
+router.use('*', async (c, next) => {
+  if (rateLimited(`oauth:ip:${callerIp(c)}`, OAUTH_IP_RATE_LIMIT)) {
+    return plainError(c, 429, 'Rate limit exceeded')
+  }
+  await next()
+})
 
 function resolveProfile(
   c: Context,
@@ -93,15 +151,33 @@ function baseUrl(c: Context): string {
   return `${proto}://${host}`
 }
 
-function rateLimited(key: string): boolean {
-  return service.hitRateLimit(key, OAUTH_RATE_LIMIT) === null
+// Looks up a registered client. Checks the length before the id is used as a
+// database key.
+function findClient(clientId: string | undefined): OAuthClient | undefined {
+  if (!clientId || clientId.length > MAX_CLIENT_ID_LENGTH) return undefined
+  return service.getClient(clientId)
 }
 
-// ---------------------------------------------------------------- authorize
+function clientOptions(client: OAuthClient): ClientOptions {
+  const parsed = parseStoredOptions(client.options)
+  // Options are checked at registration, so this only fails on a hand-edited row.
+  if (!parsed.ok) throw new Error(`Stored client options: ${parsed.error}`)
+  return parsed.options
+}
+
+function allowedRedirectUris(client: OAuthClient): string[] {
+  try {
+    const list = JSON.parse(client.redirect_uris)
+    return Array.isArray(list) ? list : []
+  } catch {
+    return []
+  }
+}
 
 // Any https:// URL, or http:// on localhost / 127.0.0.1. No fragments.
 export function validateRedirectUri(raw: string | undefined): string | null {
   if (!raw) return 'redirect_uri is required'
+  if (raw.length > 2000) return 'redirect_uri is too long'
   if (raw.includes('#')) return 'redirect_uri must not have a fragment'
   let url: URL
   try {
@@ -119,6 +195,124 @@ export function validateRedirectUri(raw: string | undefined): string | null {
   return 'redirect_uri must be https://, or http:// on localhost or 127.0.0.1'
 }
 
+// ------------------------------------------------------ client registration
+
+function publicClient(client: OAuthClient) {
+  return {
+    client_id: client.client_id,
+    name: client.name,
+    options: client.options ? client.options.split('__') : [],
+    redirect_uris: allowedRedirectUris(client),
+    organization_id: client.organization_id,
+    user_id: client.user_id,
+    created_at: client.created_at,
+  }
+}
+
+// These routes go through the global authenticate and rateLimit middleware
+// (see isOAuthPath in src/middleware). Only an API key may manage clients.
+function apiKeyUser(c: Context<{ Variables: { user: User } }>): User {
+  if (!c.req.header('x-api-key')) {
+    throw new HTTPException(403, {
+      message: 'OAuth clients are managed with an API key (x-api-key)',
+    })
+  }
+  return c.get('user')
+}
+
+router.post('/clients', async (c) => {
+  const user = apiKeyUser(c)
+  let body: any
+  try {
+    body = await c.req.json()
+  } catch {
+    throw new HTTPException(400, { message: 'The body must be JSON' })
+  }
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    throw new HTTPException(400, { message: 'The body must be a JSON object' })
+  }
+
+  const name = body.name
+  if (typeof name !== 'string' || !CLIENT_NAME.test(name)) {
+    throw new HTTPException(400, {
+      message:
+        'name is required: 1 to 50 letters, digits, "." or "-", starting with a letter or digit',
+    })
+  }
+
+  let options: string[] = []
+  if (typeof body.options === 'string') {
+    options = body.options === '' ? [] : body.options.split('__')
+  } else if (Array.isArray(body.options)) {
+    options = body.options
+  } else if (body.options !== undefined && body.options !== null) {
+    throw new HTTPException(400, {
+      message:
+        'options must be a list of strings, or one string joined with "__"',
+    })
+  }
+  const parsed = parseOptionList(options)
+  if (!parsed.ok) throw new HTTPException(400, { message: parsed.error })
+
+  let redirectUris: string[] = []
+  if (body.redirect_uris !== undefined && body.redirect_uris !== null) {
+    if (
+      !Array.isArray(body.redirect_uris) ||
+      body.redirect_uris.length > MAX_REDIRECT_URIS ||
+      body.redirect_uris.some((u: unknown) => typeof u !== 'string')
+    ) {
+      throw new HTTPException(400, {
+        message: `redirect_uris must be a list of at most ${MAX_REDIRECT_URIS} URLs`,
+      })
+    }
+    for (const uri of body.redirect_uris as string[]) {
+      const problem = validateRedirectUri(uri)
+      if (problem) {
+        throw new HTTPException(400, {
+          message: `${problem}: ${uri.slice(0, 200)}`,
+        })
+      }
+    }
+    redirectUris = body.redirect_uris
+  }
+
+  if (
+    service.countClientsOfOrganization(user.organization_id) >=
+    MAX_CLIENTS_PER_ORGANIZATION
+  ) {
+    throw new HTTPException(400, {
+      message: `An organization can have at most ${MAX_CLIENTS_PER_ORGANIZATION} OAuth clients. Delete one first.`,
+    })
+  }
+
+  const { client, clientSecret } = service.createClient({
+    name,
+    options,
+    redirectUris,
+    organizationId: user.organization_id,
+    userId: user.id,
+  })
+  return c.json({ ...publicClient(client), client_secret: clientSecret }, 201)
+})
+
+// The clients this API key's user registered. Secrets are never shown again.
+router.get('/clients', (c) => {
+  const user = apiKeyUser(c)
+  return c.json({ data: service.listClientsOfUser(user.id).map(publicClient) })
+})
+
+router.delete('/clients/:clientId', (c) => {
+  const user = apiKeyUser(c)
+  const client = findClient(c.req.param('clientId'))
+  if (!client || client.user_id !== user.id) {
+    throw new HTTPException(404, { message: 'OAuth client not found' })
+  }
+  service.deleteClient(client.client_id)
+  return c.body(null, 204)
+})
+
+// ---------------------------------------------------------------- authorize
+
 interface AuthorizeParams {
   response_type?: string
   client_id?: string
@@ -129,6 +323,7 @@ interface AuthorizeParams {
   code_challenge_method?: string
   prompt?: string
   login_hint?: string
+  access_type?: string
 }
 
 const AUTHORIZE_FIELDS: Array<keyof AuthorizeParams> = [
@@ -141,6 +336,7 @@ const AUTHORIZE_FIELDS: Array<keyof AuthorizeParams> = [
   'code_challenge_method',
   'prompt',
   'login_hint',
+  'access_type',
 ]
 
 function pickAuthorizeParams(source: Record<string, unknown>): AuthorizeParams {
@@ -167,29 +363,44 @@ function redirectWith(
 }
 
 type ValidAuthorize = {
+  client: OAuthClient
   params: AuthorizeParams & { client_id: string; redirect_uri: string }
   codeChallenge: string | null
   codeChallengeMethod: string | null
 }
 
 /**
- * Checks an authorize request. Problems with client_id or redirect_uri get a
- * 400 (never a redirect to an untrusted URL); the rest are sent back to the
- * redirect_uri as `error=...`, as RFC 6749 4.1.2.1 says.
+ * Checks an authorize request. An unregistered client_id or a redirect_uri
+ * the client may not use gets a 400 and no redirect; the other problems are
+ * sent back to the (allowed) redirect_uri as `error=...` (RFC 6749 4.1.2.1).
  */
 function validateAuthorize(
   c: Context,
   params: AuthorizeParams,
 ): ValidAuthorize | Response {
   if (!params.client_id) return plainError(c, 400, 'client_id is required')
-  const parsed = parseClientOptions(params.client_id)
-  if (!parsed.ok) return plainError(c, 400, parsed.error)
+  const client = findClient(params.client_id)
+  if (!client) {
+    return plainError(
+      c,
+      400,
+      'client_id is not registered. Register a client with POST /oauth/clients.',
+    )
+  }
 
   const redirectError = validateRedirectUri(params.redirect_uri)
   if (redirectError) return plainError(c, 400, redirectError)
   const redirectUri = params.redirect_uri as string
+  const allowed = allowedRedirectUris(client)
+  if (allowed.length > 0 && !allowed.includes(redirectUri)) {
+    return plainError(
+      c,
+      400,
+      'redirect_uri is not one of the redirect_uris registered for this client',
+    )
+  }
 
-  if (rateLimited(`oauth:authorize:${params.client_id}`)) {
+  if (rateLimited(`oauth:authorize:${client.client_id}`)) {
     return plainError(c, 429, 'Rate limit exceeded')
   }
 
@@ -229,6 +440,7 @@ function validateAuthorize(
   }
 
   return {
+    client,
     params: {
       ...params,
       client_id: params.client_id,
@@ -251,7 +463,7 @@ function approve(
   const grant = service.createGrant({
     profile: resolved.profile.name,
     tenant: resolved.tenant,
-    clientId: valid.params.client_id,
+    clientId: valid.client.client_id,
     userId: user.id,
     scope: valid.params.scope ?? '',
   })
@@ -261,6 +473,7 @@ function approve(
     codeChallenge: valid.codeChallenge,
     codeChallengeMethod: valid.codeChallengeMethod,
     promptConsent: promptsConsent(valid.params.prompt),
+    accessTypeOffline: valid.params.access_type === 'offline',
   })
   return redirectWith(valid.params.redirect_uri, {
     code,
@@ -269,15 +482,26 @@ function approve(
   })
 }
 
-function hintedOrDefaultUser(loginHint: string | undefined) {
+/**
+ * The user to sign in as, always from the client's organization: the
+ * `login_hint` user (refused when not in that organization), else the user
+ * who registered the client.
+ */
+function hintedOrDefaultUser(
+  client: OAuthClient,
+  loginHint: string | undefined,
+): TokenUser | string {
+  if (loginHint) {
+    return (
+      service.getOrganizationUserByEmail(client.organization_id, loginHint) ??
+      "login_hint does not match a user of this client's organization"
+    )
+  }
   return (
-    (loginHint ? service.getUserByEmail(loginHint) : undefined) ??
-    service.getDefaultUser()
+    service.getOrganizationUser(client.organization_id, client.user_id) ??
+    'The user who registered this client no longer exists'
   )
 }
-
-const NO_USERS =
-  'There are no sandbox users to sign in as. Create an organization first (bun run create-org).'
 
 function escapeHtml(value: string): string {
   return value
@@ -304,7 +528,7 @@ function consentPage(
     .map(
       (u) =>
         `<option value="${u.id}"${u.id === selected.id ? ' selected' : ''}>${escapeHtml(
-          `${u.name} <${u.email}> (${u.organization_name})`,
+          `${u.name} <${u.email}>`,
         )}</option>`,
     )
     .join('\n          ')
@@ -314,7 +538,7 @@ function consentPage(
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Authorize ${escapeHtml(valid.params.client_id)}</title>
+  <title>Authorize ${escapeHtml(valid.client.name)}</title>
   <style>
     body { font-family: system-ui, sans-serif; max-width: 32rem; margin: 3rem auto; padding: 0 1rem; color: #222; }
     dt { font-weight: 600; margin-top: .5rem; }
@@ -328,7 +552,8 @@ function consentPage(
   <h1>Mock OAuth: ${escapeHtml(resolved.profile.name)}</h1>
   <p>This is the Truto test API's fake OAuth provider. No real account is involved.</p>
   <dl>
-    <dt>Client</dt><dd>${escapeHtml(valid.params.client_id)}</dd>
+    <dt>Client</dt><dd>${escapeHtml(valid.client.client_id)}</dd>
+    <dt>Organization</dt><dd>${escapeHtml(selected.organization_name)}</dd>
     <dt>Scope</dt><dd>${escapeHtml(valid.params.scope || '(none)')}</dd>
     <dt>Redirects to</dt><dd>${escapeHtml(redirect.origin + redirect.pathname)}</dd>
     ${resolved.tenant ? `<dt>Tenant</dt><dd>${escapeHtml(resolved.tenant)}</dd>` : ''}
@@ -353,16 +578,26 @@ async function authorizeGet(c: Context, resolved: Resolved) {
   const valid = validateAuthorize(c, pickAuthorizeParams(query))
   if (valid instanceof Response) return valid
 
-  const user = hintedOrDefaultUser(valid.params.login_hint)
-  if (!user) return plainError(c, 400, NO_USERS)
+  const user = hintedOrDefaultUser(valid.client, valid.params.login_hint)
+  if (typeof user === 'string') return plainError(c, 400, user)
 
+  // auto_approve needs a registered client, so it only ever signs in a user
+  // of the client's own organization.
   if (query.auto_approve === '1' || query.auto_approve === 'true') {
     return approve(resolved, valid, user)
   }
 
-  const users = service.listUsers(CONSENT_PAGE_USER_LIMIT)
+  const users = service.listOrganizationUsers(
+    valid.client.organization_id,
+    CONSENT_PAGE_USER_LIMIT,
+  )
   if (!users.some((u) => u.id === user.id)) users.unshift(user)
   c.header('Cache-Control', 'no-store')
+  c.header(
+    'Content-Security-Policy',
+    "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'",
+  )
+  c.header('X-Frame-Options', 'DENY')
   return c.html(consentPage(resolved, valid, users, user))
 }
 
@@ -387,17 +622,20 @@ async function authorizePost(c: Context, resolved: Resolved) {
     return plainError(c, 400, 'decision must be approve or deny')
   }
 
-  let user: TokenUser | undefined
+  let user: TokenUser | string
   if (typeof form.user_id === 'string' && form.user_id !== '') {
-    if (!/^\d+$/.test(form.user_id)) {
+    if (!/^\d{1,12}$/.test(form.user_id)) {
       return plainError(c, 400, 'user_id is not valid')
     }
-    user = service.getTokenUser(Number(form.user_id))
-    if (!user) return plainError(c, 400, 'user_id does not exist')
+    user =
+      service.getOrganizationUser(
+        valid.client.organization_id,
+        Number(form.user_id),
+      ) ?? "user_id is not a user of this client's organization"
   } else {
-    user = hintedOrDefaultUser(valid.params.login_hint)
-    if (!user) return plainError(c, 400, NO_USERS)
+    user = hintedOrDefaultUser(valid.client, valid.params.login_hint)
   }
+  if (typeof user === 'string') return plainError(c, 400, user)
   return approve(resolved, valid, user)
 }
 
@@ -497,15 +735,10 @@ function readCredentials(
   let basic: Credentials | null = null
   const header = c.req.header('authorization')
   if (header && /^basic\s+/i.test(header)) {
-    let decoded: string
-    try {
-      decoded = Buffer.from(
-        header.replace(/^basic\s+/i, '').trim(),
-        'base64',
-      ).toString('utf8')
-    } catch {
-      return 'The Basic authorization header is not valid'
-    }
+    const decoded = Buffer.from(
+      header.replace(/^basic\s+/i, '').trim(),
+      'base64',
+    ).toString('utf8')
     const colon = decoded.indexOf(':')
     if (colon < 0) return 'The Basic authorization header is not valid'
     basic = {
@@ -539,11 +772,16 @@ function readCredentials(
   return { clientId: bodyId, clientSecret: bodySecret }
 }
 
-type AuthenticatedClient = Credentials & { options: ClientOptions }
+type AuthenticatedClient = {
+  client: OAuthClient
+  clientId: string
+  clientSecret: string
+  options: ClientOptions
+}
 
 /**
- * Shared start of the token and revoke endpoints: body, credentials, rate
- * limit, client_id options, secret check.
+ * Shared start of the token and revoke endpoints: body, credentials, a
+ * registered client, rate limit, secret check.
  */
 async function authenticate(
   c: Context,
@@ -562,7 +800,16 @@ async function authenticate(
   if (typeof credentials === 'string') {
     return oauthError(c, profile, 'invalid_client', credentials)
   }
-  if (rateLimited(`oauth:client:${credentials.clientId}`)) {
+  const client = findClient(credentials.clientId)
+  if (!client) {
+    return oauthError(
+      c,
+      profile,
+      'invalid_client',
+      'client_id is not registered',
+    )
+  }
+  if (rateLimited(`oauth:client:${client.client_id}`)) {
     return send(
       c,
       profile,
@@ -570,21 +817,18 @@ async function authenticate(
       formatError(profile, 'rate_limited', 'Rate limit exceeded'),
     )
   }
-  const parsed = parseClientOptions(credentials.clientId)
-  if (!parsed.ok) {
-    return oauthError(c, profile, 'invalid_client', parsed.error)
+  if (!service.checkClientSecret(client, credentials.clientSecret)) {
+    return oauthError(c, profile, 'invalid_client', 'client_secret is wrong')
   }
-  if (
-    !service.authenticateClient(credentials.clientId, credentials.clientSecret)
-  ) {
-    return oauthError(
-      c,
-      profile,
-      'invalid_client',
-      'client_secret does not match the one first used with this client_id',
-    )
+  return {
+    body,
+    client: {
+      client,
+      clientId: client.client_id,
+      clientSecret: credentials.clientSecret,
+      options: clientOptions(client),
+    },
   }
-  return { body, client: { ...credentials, options: parsed.options } }
 }
 
 function sha256Base64Url(value: string): string {
@@ -729,10 +973,14 @@ function authorizationCodeGrant(
     )
   }
 
-  const giveRefresh = profile.refreshOnlyOnFirstConsent
-    ? code.prompt_consent === 1 ||
+  let giveRefresh = true
+  if (profile.refreshNeedsOfflineAccess && code.access_type_offline !== 1) {
+    giveRefresh = false
+  } else if (profile.refreshOnlyOnFirstConsent) {
+    giveRefresh =
+      code.prompt_consent === 1 ||
       !service.hasLiveRefreshToken(profile.name, client.clientId, user.id)
-    : true
+  }
   const refreshToken = giveRefresh
     ? service.issueToken('refresh', grant.id, refreshExpiry(profile))
     : null
@@ -786,14 +1034,31 @@ function refreshTokenGrant(
       'The refresh token was issued to another client',
     )
   }
-  if (token.revoked_at_ms !== null || grant.revoked_at_ms !== null) {
+  if (grant.revoked_at_ms !== null) {
     return oauthError(
       c,
       profile,
       'invalid_refresh_token',
-      profile.refresh === 'rotate' && grant.revoked_at_ms === null
-        ? 'The refresh token was already used or revoked'
-        : 'The refresh token was revoked',
+      'The refresh token was revoked',
+    )
+  }
+  if (token.revoked_at_ms !== null) {
+    // A rotated refresh token played again. With reuse-revokes, treat it as
+    // stolen and end the whole authorization (RFC 9700 4.14.2).
+    if (client.options.reuseRevokes) {
+      service.revokeGrant(grant.id)
+      return oauthError(
+        c,
+        profile,
+        'invalid_refresh_token',
+        'The refresh token was already used; the authorization is revoked (reuse-revokes)',
+      )
+    }
+    return oauthError(
+      c,
+      profile,
+      'invalid_refresh_token',
+      'The refresh token was already used or revoked',
     )
   }
   if (token.expires_at_ms !== null && nowMs() >= token.expires_at_ms) {
@@ -814,7 +1079,7 @@ function refreshTokenGrant(
           c,
           profile,
           'invalid_scope',
-          `Scope "${s}" was not granted`,
+          `Scope "${s.slice(0, 100)}" was not granted`,
         )
       }
     }
@@ -822,15 +1087,17 @@ function refreshTokenGrant(
   }
 
   const limit = client.options.failRefreshAfter
-  if (!service.countRefresh(grant.id, limit)) {
-    return oauthError(
+  const limitReached = () =>
+    oauthError(
       c,
       profile,
       'invalid_refresh_token',
       `This authorization reached its refresh limit (fail-refresh-after-${limit})`,
     )
-  }
+  if (limit !== null && grant.refresh_count >= limit) return limitReached()
 
+  // Rotate first: of several concurrent refreshes with one rotating token,
+  // only the one that rotates it goes on to count against the limit.
   let refreshToken: string | null
   switch (profile.refresh) {
     case 'rotate':
@@ -863,6 +1130,13 @@ function refreshTokenGrant(
       break
   }
 
+  if (!service.countRefresh(grant.id, limit)) {
+    if (refreshToken && refreshToken !== token.token) {
+      service.revokeToken(refreshToken)
+    }
+    return limitReached()
+  }
+
   const user = service.getTokenUser(grant.user_id)
   if (!user) {
     return oauthError(
@@ -881,15 +1155,24 @@ function refreshTokenGrant(
   })
 }
 
+// client_credentials acts as the user whose API key registered the client.
 function clientCredentialsGrant(
   c: Context,
   resolved: Resolved,
   client: AuthenticatedClient,
   body: Body,
 ): Response {
-  const user = service.getDefaultUser()
+  const user = service.getOrganizationUser(
+    client.client.organization_id,
+    client.client.user_id,
+  )
   if (!user) {
-    return oauthError(c, resolved.profile, 'invalid_request', NO_USERS)
+    return oauthError(
+      c,
+      resolved.profile,
+      'invalid_request',
+      'The user who registered this client no longer exists',
+    )
   }
   const grant = service.createGrant({
     profile: resolved.profile.name,
@@ -925,7 +1208,7 @@ async function token(c: Context, resolved: Resolved) {
       formatError(
         profile,
         fault.status === 429 ? 'rate_limited' : 'server_error',
-        `Forced by the client_id option token-${fault.status} (call ${calls})`,
+        `Forced by the client option token-${fault.status} (call ${calls})`,
       ),
     )
     if (fault.status === 429) response.headers.set('Retry-After', '1')
@@ -947,7 +1230,7 @@ async function token(c: Context, resolved: Resolved) {
         c,
         profile,
         'unsupported_grant_type',
-        `grant_type "${body.grant_type}" is not supported`,
+        `grant_type "${body.grant_type.slice(0, 50)}" is not supported`,
       )
   }
 }
@@ -989,7 +1272,7 @@ async function revoke(c: Context, resolved: Resolved) {
 
 export function bearerToken(header: string | undefined): string | null {
   if (!header) return null
-  const match = header.match(/^bearer\s+(\S+)\s*$/i)
+  const match = header.match(/^bearer\s+(\S{1,500})\s*$/i)
   return match ? match[1] : null
 }
 
@@ -1034,6 +1317,16 @@ async function userinfo(c: Context, resolved: Resolved) {
   const user = service.getTokenUser(check.grant.user_id)
   if (!user) return unauthorized('The user of this token no longer exists')
 
+  // Salesforce's identity URL names the organization and user.
+  const orgParam = c.req.param('organizationId')
+  const userParam = c.req.param('userId')
+  if (
+    orgParam !== undefined &&
+    (orgParam !== String(user.organization_id) || userParam !== String(user.id))
+  ) {
+    return plainError(c, 404, "This identity URL is not the token's user")
+  }
+
   const [givenName, ...rest] = user.name.split(' ')
   return c.json({
     sub: String(user.id),
@@ -1055,17 +1348,24 @@ async function userinfo(c: Context, resolved: Resolved) {
 
 type Handler = (c: Context, resolved: Resolved) => Promise<Response>
 
-function route(handler: Handler) {
+function route(handler: Handler, fixedProfile?: string) {
   return (c: Context) => {
     const resolved = resolveProfile(
       c,
-      c.req.param('profile') as string,
+      fixedProfile ?? (c.req.param('profile') as string),
       c.req.param('tenant') ?? null,
     )
     if (resolved instanceof Response) return resolved
     return handler(c, resolved)
   }
 }
+
+// Salesforce's identity URL (the `id` in its token response). Only on the
+// salesforce profile.
+router.get(
+  '/salesforce/id/:organizationId/:userId',
+  route(userinfo, 'salesforce'),
+)
 
 for (const prefix of ['/:profile', '/:profile/:tenant']) {
   router.get(`${prefix}/authorize`, route(authorizeGet))
@@ -1074,7 +1374,5 @@ for (const prefix of ['/:profile', '/:profile/:tenant']) {
   router.post(`${prefix}/revoke`, route(revoke))
   router.get(`${prefix}/userinfo`, route(userinfo))
 }
-// Salesforce's identity URL (the `id` in its token response).
-router.get('/:profile/id/:organizationId/:userId', route(userinfo))
 
 export default router

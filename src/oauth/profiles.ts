@@ -78,6 +78,9 @@ export interface OAuthProfile {
   // Google: a refresh token only on the first consent for a client + user,
   // unless the authorize request had `prompt=consent`.
   refreshOnlyOnFirstConsent?: boolean
+  // Google: no refresh token unless the authorize request had
+  // `access_type=offline`.
+  refreshNeedsOfflineAccess?: boolean
   // Life of a refresh token in seconds. Unset: refresh tokens never expire.
   refreshTokenTtlSeconds?: number
   // Slack: also issue a user token, returned under `authed_user`.
@@ -140,10 +143,11 @@ export const PROFILES: Record<string, OAuthProfile> = {
   google: {
     name: 'google',
     description:
-      'refresh_token only on the first consent for a client + user (or with prompt=consent); refresh responses never include one.',
+      'refresh_token only with access_type=offline, and then only on the first consent for a client + user (or with prompt=consent); refresh responses never include one.',
     clientAuth: 'any',
     refresh: 'omit',
     refreshOnlyOnFirstConsent: true,
+    refreshNeedsOfflineAccess: true,
     formatToken: (ctx) =>
       withRefresh(
         {

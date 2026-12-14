@@ -22,6 +22,28 @@ components:
         sandbox user the token was issued for.
 
   schemas:
+    OAuthClient:
+      type: object
+      properties:
+        client_id:
+          type: string
+        name:
+          type: string
+        options:
+          type: array
+          items:
+            type: string
+        redirect_uris:
+          type: array
+          items:
+            type: string
+        organization_id:
+          type: integer
+        user_id:
+          type: integer
+        created_at:
+          type: string
+
     OAuthTokenRequest:
       type: object
       required: [grant_type]
@@ -1394,6 +1416,103 @@ paths:
         '404':
           description: SSO app not found 
 
+  /oauth/clients:
+    post:
+      summary: Register a mock OAuth client
+      description: >-
+        Registers an OAuth client for the API key's organization and user.
+        The secret is returned only here.
+      tags: [OAuth]
+      security:
+        - ApiKeyAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name:
+                  type: string
+                  description: 1 to 50 letters, digits, "." or "-"
+                options:
+                  description: >-
+                    Client options (ttl-N, fail-refresh-after-N, token-429,
+                    token-500, token-429-every-N, token-500-every-N,
+                    reuse-revokes), as a list or one string joined with "__"
+                  oneOf:
+                    - type: array
+                      items:
+                        type: string
+                    - type: string
+                redirect_uris:
+                  type: array
+                  maxItems: 20
+                  items:
+                    type: string
+      responses:
+        '201':
+          description: The client, with client_secret
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/OAuthClient'
+                  - type: object
+                    properties:
+                      client_secret:
+                        type: string
+        '400':
+          description: Bad name, options or redirect_uris, or too many clients
+        '401':
+          description: Unauthorized
+        '403':
+          description: Not an API key (a Bearer token cannot manage clients)
+    get:
+      summary: List the OAuth clients this API key's user registered
+      tags: [OAuth]
+      security:
+        - ApiKeyAuth: []
+      responses:
+        '200':
+          description: The clients, without secrets
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/OAuthClient'
+        '401':
+          description: Unauthorized
+        '403':
+          description: Not an API key
+
+  /oauth/clients/{client_id}:
+    delete:
+      summary: Delete an OAuth client and revoke its tokens
+      tags: [OAuth]
+      security:
+        - ApiKeyAuth: []
+      parameters:
+        - name: client_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '204':
+          description: Deleted
+        '401':
+          description: Unauthorized
+        '403':
+          description: Not an API key
+        '404':
+          description: Not a client of this API key's user
+
   /oauth/{profile}/authorize:
     get:
       summary: Mock OAuth authorize (consent page)
@@ -1418,15 +1537,15 @@ paths:
         - name: client_id
           in: query
           required: true
-          description: >-
-            Any name, optionally with options after `__`, e.g.
-            myapp__ttl-120__fail-refresh-after-3 (see README)
+          description: A client_id from POST /oauth/clients
           schema:
             type: string
         - name: redirect_uri
           in: query
           required: true
-          description: Any https:// URL, or http:// on localhost or 127.0.0.1
+          description: >-
+            One of the client's redirect_uris; when it registered none, any
+            https:// URL, or http:// on localhost or 127.0.0.1
           schema:
             type: string
         - name: state
@@ -1448,12 +1567,19 @@ paths:
             enum: [S256, plain]
         - name: login_hint
           in: query
-          description: Email of the sandbox user to sign in as
+          description: >-
+            Email of the user to sign in as; must be in the client's
+            organization
           schema:
             type: string
         - name: prompt
           in: query
           description: google profile - `consent` returns a refresh token again
+          schema:
+            type: string
+        - name: access_type
+          in: query
+          description: google profile - `offline` is needed for a refresh token
           schema:
             type: string
         - name: auto_approve
@@ -1538,6 +1664,8 @@ paths:
             application/json). slack and github also answer errors with 200.
         '400':
           description: RFC 6749 error (invalid_grant, invalid_request, ...)
+        '413':
+          description: Body over 64 KB
         '401':
           description: invalid_client
         '429':
@@ -1624,15 +1752,15 @@ paths:
         - name: client_id
           in: query
           required: true
-          description: >-
-            Any name, optionally with options after `__`, e.g.
-            myapp__ttl-120__fail-refresh-after-3 (see README)
+          description: A client_id from POST /oauth/clients
           schema:
             type: string
         - name: redirect_uri
           in: query
           required: true
-          description: Any https:// URL, or http:// on localhost or 127.0.0.1
+          description: >-
+            One of the client's redirect_uris; when it registered none, any
+            https:// URL, or http:// on localhost or 127.0.0.1
           schema:
             type: string
         - name: state
@@ -1654,12 +1782,19 @@ paths:
             enum: [S256, plain]
         - name: login_hint
           in: query
-          description: Email of the sandbox user to sign in as
+          description: >-
+            Email of the user to sign in as; must be in the client's
+            organization
           schema:
             type: string
         - name: prompt
           in: query
           description: google profile - `consent` returns a refresh token again
+          schema:
+            type: string
+        - name: access_type
+          in: query
+          description: google profile - `offline` is needed for a refresh token
           schema:
             type: string
         - name: auto_approve
@@ -1738,6 +1873,8 @@ paths:
             application/json). slack and github also answer errors with 200.
         '400':
           description: RFC 6749 error (invalid_grant, invalid_request, ...)
+        '413':
+          description: Body over 64 KB
         '401':
           description: invalid_client
         '429':
@@ -1800,6 +1937,7 @@ paths:
   /oauth/salesforce/id/{organization_id}/{user_id}:
     get:
       summary: Salesforce identity URL (the id in its token response)
+      description: Only for the token's own organization and user (else 404).
       tags: [OAuth]
       security:
         - OAuthBearer: []
