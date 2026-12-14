@@ -14,6 +14,7 @@ import attachmentsRouter from './tickets/attachmentsRouter'
 import testStatusCodeRouter from './test-status-code/testStatusCodeRouter'
 import fileRouter from './files/fileRouter'
 import ssoAppsRouter from './sso/ssoAppsRouter'
+import oauthRouter from './oauth/oauthRouter'
 import * as path from 'node:path'
 
 // Ensure the schema is up to date on boot (idempotent; preserves existing data)
@@ -97,6 +98,9 @@ app.route('/files', fileRouter)
 
 // Mount SSO app authorization routes (Unified Single Sign-On fixture)
 app.route('/sso-apps', ssoAppsRouter)
+
+// Mount the mock OAuth 2.0 provider (exempt from x-api-key; see src/oauth)
+app.route('/oauth', oauthRouter)
 
 // Start the server
 const port = process.env.PORT || 3000

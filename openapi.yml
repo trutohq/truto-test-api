@@ -14,8 +14,36 @@ components:
       type: apiKey
       in: header
       name: x-api-key
+    OAuthBearer:
+      type: http
+      scheme: bearer
+      description: >-
+        An access token from the mock OAuth provider (/oauth). Acts as the
+        sandbox user the token was issued for.
 
   schemas:
+    OAuthTokenRequest:
+      type: object
+      required: [grant_type]
+      properties:
+        grant_type:
+          type: string
+          enum: [authorization_code, refresh_token, client_credentials]
+        code:
+          type: string
+        redirect_uri:
+          type: string
+        code_verifier:
+          type: string
+        refresh_token:
+          type: string
+        scope:
+          type: string
+        client_id:
+          type: string
+        client_secret:
+          type: string
+
     Error:
       type: object
       properties:
@@ -544,6 +572,7 @@ components:
 
 security:
   - ApiKeyAuth: []
+  - OAuthBearer: []
 
 paths:
   /:
@@ -1364,3 +1393,429 @@ paths:
           description: Access denied
         '404':
           description: SSO app not found 
+
+  /oauth/{profile}/authorize:
+    get:
+      summary: Mock OAuth authorize (consent page)
+      tags: [OAuth]
+      security: []
+      parameters:
+        - name: profile
+          in: path
+          required: true
+          description: >-
+            OAuth profile: standard, rotating, google, salesforce, quickbooks,
+            slack, github or expires_at. For microsoft use the
+            /oauth/microsoft/{tenant}/... paths.
+          schema:
+            type: string
+        - name: response_type
+          in: query
+          required: true
+          schema:
+            type: string
+            enum: [code]
+        - name: client_id
+          in: query
+          required: true
+          description: >-
+            Any name, optionally with options after `__`, e.g.
+            myapp__ttl-120__fail-refresh-after-3 (see README)
+          schema:
+            type: string
+        - name: redirect_uri
+          in: query
+          required: true
+          description: Any https:// URL, or http:// on localhost or 127.0.0.1
+          schema:
+            type: string
+        - name: state
+          in: query
+          schema:
+            type: string
+        - name: scope
+          in: query
+          schema:
+            type: string
+        - name: code_challenge
+          in: query
+          schema:
+            type: string
+        - name: code_challenge_method
+          in: query
+          schema:
+            type: string
+            enum: [S256, plain]
+        - name: login_hint
+          in: query
+          description: Email of the sandbox user to sign in as
+          schema:
+            type: string
+        - name: prompt
+          in: query
+          description: google profile - `consent` returns a refresh token again
+          schema:
+            type: string
+        - name: auto_approve
+          in: query
+          description: 1 skips the consent page and redirects at once
+          schema:
+            type: string
+            enum: ['1']
+      responses:
+        '200':
+          description: Consent page (HTML)
+        '302':
+          description: >-
+            Redirect to redirect_uri with code and state (auto_approve), or
+            with error
+        '400':
+          description: Bad client_id or redirect_uri
+        '404':
+          description: Unknown profile
+    post:
+      summary: Mock OAuth consent decision
+      tags: [OAuth]
+      security: []
+      parameters:
+        - name: profile
+          in: path
+          required: true
+          description: >-
+            OAuth profile: standard, rotating, google, salesforce, quickbooks,
+            slack, github or expires_at. For microsoft use the
+            /oauth/microsoft/{tenant}/... paths.
+          schema:
+            type: string
+      requestBody:
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              properties:
+                decision:
+                  type: string
+                  enum: [approve, deny]
+                user_id:
+                  type: integer
+      responses:
+        '302':
+          description: Redirect with code and state, or error=access_denied
+        '400':
+          description: Bad request
+
+  /oauth/{profile}/token:
+    post:
+      summary: Mock OAuth token endpoint
+      description: >-
+        Grants authorization_code, refresh_token and client_credentials.
+        Client credentials by HTTP Basic or in the body. The response shape
+        depends on the profile (see README).
+      tags: [OAuth]
+      security: []
+      parameters:
+        - name: profile
+          in: path
+          required: true
+          description: >-
+            OAuth profile: standard, rotating, google, salesforce, quickbooks,
+            slack, github or expires_at. For microsoft use the
+            /oauth/microsoft/{tenant}/... paths.
+          schema:
+            type: string
+      requestBody:
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/OAuthTokenRequest'
+          application/json:
+            schema:
+              $ref: '#/components/schemas/OAuthTokenRequest'
+      responses:
+        '200':
+          description: >-
+            Token response (form-encoded for github without Accept:
+            application/json). slack and github also answer errors with 200.
+        '400':
+          description: RFC 6749 error (invalid_grant, invalid_request, ...)
+        '401':
+          description: invalid_client
+        '429':
+          description: Rate limited, or forced by the token-429 client_id option
+        '500':
+          description: Forced by the token-500 client_id option
+
+  /oauth/{profile}/revoke:
+    post:
+      summary: Mock OAuth token revocation (RFC 7009)
+      tags: [OAuth]
+      security: []
+      parameters:
+        - name: profile
+          in: path
+          required: true
+          description: >-
+            OAuth profile: standard, rotating, google, salesforce, quickbooks,
+            slack, github or expires_at. For microsoft use the
+            /oauth/microsoft/{tenant}/... paths.
+          schema:
+            type: string
+      requestBody:
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              required: [token]
+              properties:
+                token:
+                  type: string
+                token_type_hint:
+                  type: string
+                client_id:
+                  type: string
+                client_secret:
+                  type: string
+      responses:
+        '200':
+          description: Revoked, or the token was unknown
+        '401':
+          description: invalid_client
+
+  /oauth/{profile}/userinfo:
+    get:
+      summary: Mock OAuth userinfo
+      tags: [OAuth]
+      security:
+        - OAuthBearer: []
+      parameters:
+        - name: profile
+          in: path
+          required: true
+          description: >-
+            OAuth profile: standard, rotating, google, salesforce, quickbooks,
+            slack, github or expires_at. For microsoft use the
+            /oauth/microsoft/{tenant}/... paths.
+          schema:
+            type: string
+      responses:
+        '200':
+          description: The sandbox user the token maps to
+        '401':
+          description: Missing, unknown, expired or revoked token
+
+  /oauth/microsoft/{tenant}/authorize:
+    get:
+      summary: Mock OAuth authorize (consent page)
+      tags: [OAuth]
+      security: []
+      parameters:
+        - name: tenant
+          in: path
+          required: true
+          description: Tenant name (any value made of letters, digits, . _ -)
+          schema:
+            type: string
+        - name: response_type
+          in: query
+          required: true
+          schema:
+            type: string
+            enum: [code]
+        - name: client_id
+          in: query
+          required: true
+          description: >-
+            Any name, optionally with options after `__`, e.g.
+            myapp__ttl-120__fail-refresh-after-3 (see README)
+          schema:
+            type: string
+        - name: redirect_uri
+          in: query
+          required: true
+          description: Any https:// URL, or http:// on localhost or 127.0.0.1
+          schema:
+            type: string
+        - name: state
+          in: query
+          schema:
+            type: string
+        - name: scope
+          in: query
+          schema:
+            type: string
+        - name: code_challenge
+          in: query
+          schema:
+            type: string
+        - name: code_challenge_method
+          in: query
+          schema:
+            type: string
+            enum: [S256, plain]
+        - name: login_hint
+          in: query
+          description: Email of the sandbox user to sign in as
+          schema:
+            type: string
+        - name: prompt
+          in: query
+          description: google profile - `consent` returns a refresh token again
+          schema:
+            type: string
+        - name: auto_approve
+          in: query
+          description: 1 skips the consent page and redirects at once
+          schema:
+            type: string
+            enum: ['1']
+      responses:
+        '200':
+          description: Consent page (HTML)
+        '302':
+          description: >-
+            Redirect to redirect_uri with code and state (auto_approve), or
+            with error
+        '400':
+          description: Bad client_id or redirect_uri
+        '404':
+          description: Unknown profile
+    post:
+      summary: Mock OAuth consent decision
+      tags: [OAuth]
+      security: []
+      parameters:
+        - name: tenant
+          in: path
+          required: true
+          description: Tenant name (any value made of letters, digits, . _ -)
+          schema:
+            type: string
+      requestBody:
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              properties:
+                decision:
+                  type: string
+                  enum: [approve, deny]
+                user_id:
+                  type: integer
+      responses:
+        '302':
+          description: Redirect with code and state, or error=access_denied
+        '400':
+          description: Bad request
+
+  /oauth/microsoft/{tenant}/token:
+    post:
+      summary: Mock OAuth token endpoint
+      description: >-
+        Grants authorization_code, refresh_token and client_credentials.
+        Client credentials by HTTP Basic or in the body. The response shape
+        depends on the profile (see README).
+      tags: [OAuth]
+      security: []
+      parameters:
+        - name: tenant
+          in: path
+          required: true
+          description: Tenant name (any value made of letters, digits, . _ -)
+          schema:
+            type: string
+      requestBody:
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/OAuthTokenRequest'
+          application/json:
+            schema:
+              $ref: '#/components/schemas/OAuthTokenRequest'
+      responses:
+        '200':
+          description: >-
+            Token response (form-encoded for github without Accept:
+            application/json). slack and github also answer errors with 200.
+        '400':
+          description: RFC 6749 error (invalid_grant, invalid_request, ...)
+        '401':
+          description: invalid_client
+        '429':
+          description: Rate limited, or forced by the token-429 client_id option
+        '500':
+          description: Forced by the token-500 client_id option
+
+  /oauth/microsoft/{tenant}/revoke:
+    post:
+      summary: Mock OAuth token revocation (RFC 7009)
+      tags: [OAuth]
+      security: []
+      parameters:
+        - name: tenant
+          in: path
+          required: true
+          description: Tenant name (any value made of letters, digits, . _ -)
+          schema:
+            type: string
+      requestBody:
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              required: [token]
+              properties:
+                token:
+                  type: string
+                token_type_hint:
+                  type: string
+                client_id:
+                  type: string
+                client_secret:
+                  type: string
+      responses:
+        '200':
+          description: Revoked, or the token was unknown
+        '401':
+          description: invalid_client
+
+  /oauth/microsoft/{tenant}/userinfo:
+    get:
+      summary: Mock OAuth userinfo
+      tags: [OAuth]
+      security:
+        - OAuthBearer: []
+      parameters:
+        - name: tenant
+          in: path
+          required: true
+          description: Tenant name (any value made of letters, digits, . _ -)
+          schema:
+            type: string
+      responses:
+        '200':
+          description: The sandbox user the token maps to
+        '401':
+          description: Missing, unknown, expired or revoked token
+
+  /oauth/salesforce/id/{organization_id}/{user_id}:
+    get:
+      summary: Salesforce identity URL (the id in its token response)
+      tags: [OAuth]
+      security:
+        - OAuthBearer: []
+      parameters:
+        - name: organization_id
+          in: path
+          required: true
+          schema:
+            type: integer
+        - name: user_id
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        '200':
+          description: The sandbox user the token maps to
+        '401':
+          description: Missing, unknown, expired or revoked token

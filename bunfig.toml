@@ -1,0 +1,3 @@
+[test]
+# Points DATABASE_PATH at a temporary SQLite file before any test loads.
+preload = ["./src/testSetup.ts"]
