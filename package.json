@@ -9,6 +9,7 @@
     "seed-data": "TZ=Etc/UTC bun run src/cli/seed-data.ts",
     "seed-directory": "TZ=Etc/UTC bun run src/cli/seed-directory.ts",
     "seed-sso": "TZ=Etc/UTC bun run src/cli/seed-sso.ts",
+    "test": "TZ=Etc/UTC bun test",
     "format": "prettier --write \"src/**/*.{ts,tsx,js,jsx,json,md}\"",
     "format:check": "prettier --check \"src/**/*.{ts,tsx,js,jsx,json,md}\"",
     "prepare": "husky"

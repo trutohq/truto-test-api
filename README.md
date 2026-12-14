@@ -102,6 +102,8 @@ Rate limit the API calls to 5 per second. Use x-ratelimit-limit, x-ratelimit-rem
 
 The rate limit is enforced on an API key level.
 
+An access token from the mock OAuth provider can be used instead of an API key: `Authorization: Bearer <access token>`. See "OAuth provider testing" below.
+
 ### Pagination
 
 The pagination will be cursor based and the response format will be
@@ -331,3 +333,158 @@ filter, and exposes a single-grant `GET /sso-apps/:id`, for direct proxy testing
   of SAML/OIDC apps; the same app appears once per authorizing user.
 - Native / anonymous flags and scopes are synthetic and stable; they do not
   change unless you re-seed.
+
+## OAuth provider testing
+
+The server has a mock OAuth 2.0 authorization server at `/oauth`. Point a Truto integration at it to connect OAuth accounts in staging, where real vendors refuse staging's redirect URL.
+
+Every OAuth client is registered with an API key and belongs to that key's organization. A client can only sign in users of its own organization, so a token never reaches another organization's data.
+
+Clients, codes and tokens are rows in SQLite (`oauth_*` tables), so refresh and revoke are real and survive a restart.
+
+### 1. Register a client
+
+```bash
+curl -X POST https://truto-test-api.truto.one/oauth/clients \
+  -H "x-api-key: $API_KEY" -H "content-type: application/json" \
+  -d '{ "name": "truto-staging", "options": ["ttl-120", "fail-refresh-after-3"] }'
+```
+
+```json
+{
+  "client_id": "truto-staging__ttl-120__fail-refresh-after-3__Xk3v9QpL2mAa",
+  "client_secret": "mockoauth_cs_...",
+  "name": "truto-staging",
+  "options": ["ttl-120", "fail-refresh-after-3"],
+  "redirect_uris": [],
+  "organization_id": 1,
+  "user_id": 1,
+  "created_at": "..."
+}
+```
+
+- `name`: 1 to 50 letters, digits, `.` or `-`.
+- `options`: optional, a list (`["ttl-120"]`) or one string joined with `__` (`"ttl-120__token-500"`). See "Client options" below.
+- `redirect_uris`: optional list of up to 20 URLs. When it is empty or left out, any `https://` URL, or `http://` on `localhost` or `127.0.0.1`, is accepted (Truto staging and production use different callback URLs). When it is set, `redirect_uri` must be one of them exactly.
+- The secret is shown only once. Only its hash is stored.
+- The client_id is `<name>__<options>__<random suffix>`, so the Truto config shows which options it has. The options are stored with the client; editing the client_id does not change them.
+- An organization can have at most 100 clients.
+
+Manage clients with the same API key:
+
+- `GET /oauth/clients` lists the clients this key's user registered (no secrets).
+- `DELETE /oauth/clients/<client_id>` deletes one and revokes every token it issued.
+
+A Bearer token cannot manage clients (403).
+
+### 2. Endpoints
+
+`<profile>` is one of the profiles below. The `microsoft` profile takes a tenant: `/oauth/microsoft/<tenant>/...`.
+
+| Endpoint                                      | What it does                                                                                                                                                                                                                                                                                                                                     |
+| --------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `GET /oauth/<profile>/authorize`              | `response_type=code`, `client_id`, `redirect_uri`, `state`, `scope`, optional PKCE `code_challenge` + `code_challenge_method` (`S256` or `plain`), optional `login_hint`, `prompt`, `access_type`. Shows a consent page (pick a user of the client's organization, Approve or Deny). Add `auto_approve=1` to skip the page and redirect at once. |
+| `POST /oauth/<profile>/authorize`             | The consent page posts here. `decision=approve` redirects with `code` and `state`; `decision=deny` redirects with `error=access_denied`.                                                                                                                                                                                                         |
+| `POST /oauth/<profile>/token`                 | Grants `authorization_code`, `refresh_token`, `client_credentials`. Form-encoded or JSON body. Client credentials by HTTP Basic or `client_id` + `client_secret` in the body.                                                                                                                                                                    |
+| `POST /oauth/<profile>/revoke`                | RFC 7009. Revoking a refresh token revokes the whole authorization and its access tokens; revoking an access token revokes only that token. Always 200 for a registered client.                                                                                                                                                                  |
+| `GET /oauth/<profile>/userinfo`               | `Authorization: Bearer <access token>`. Returns the mapped sandbox user.                                                                                                                                                                                                                                                                         |
+| `GET /oauth/salesforce/id/<org id>/<user id>` | Salesforce's identity URL (the `id` in its token response). Salesforce profile only, and only for the token's own user. Same body as `userinfo`.                                                                                                                                                                                                 |
+
+Rules:
+
+- An unregistered `client_id` gets a 400 with no redirect at `authorize`, and `invalid_client` at `token` and `revoke`. A wrong secret is `invalid_client`.
+- A `redirect_uri` that the client may not use, or that has a fragment, gets a 400 and no redirect. Other `authorize` errors are sent to the (allowed) `redirect_uri` as `error=...`.
+- Users: the consent page lists only users of the client's organization. `login_hint` must be the email of a user in that organization, and a posted `user_id` must be one too; otherwise the answer is 400. With no `login_hint`, the user who registered the client is preselected (and used by `auto_approve=1`). `client_credentials` always acts as the user who registered the client.
+- A code works once and expires after 5 minutes. A second use answers `invalid_grant` and revokes the tokens issued from the first use. A failed exchange (wrong `redirect_uri`, wrong PKCE verifier, expired) also uses the code up.
+- `redirect_uri` at the token endpoint must equal the one sent to `authorize`.
+- Scopes are echoed back as `scope` and kept per authorization. They do not restrict what a token can do on the sandbox API.
+- Access tokens start with `mockoauth_at_`, refresh tokens with `mockoauth_rt_`, codes with `mockoauth_code_`, client secrets with `mockoauth_cs_`.
+- Errors are RFC 6749 JSON (`{ "error": "invalid_grant", "error_description": "..." }`): 401 for `invalid_client`, 400 for the rest, unless the profile says otherwise.
+- Limits: 20 calls a second per `client_id` (per token for `userinfo`; `OAUTH_RATE_LIMIT_PER_SECOND`), 50 calls a second per caller IP over all of `/oauth` (`OAUTH_IP_RATE_LIMIT_PER_SECOND`; the IP is `cf-connecting-ip`, else the socket address), and request bodies up to 64 KB (413 above that).
+- Old rows are pruned as the server writes: codes 1 hour after they expire, tokens 7 days after they expire or are revoked, and rate limit counters after 1 minute.
+- The consent page sends `Content-Security-Policy: frame-ancestors 'none'` and `X-Frame-Options: DENY`.
+- `instance_url` and the Salesforce `id` use the request's host (`x-forwarded-proto` and `x-forwarded-host` are honoured). Set `PUBLIC_BASE_URL` to fix it.
+
+### The sandbox API with an OAuth token
+
+Every sandbox route also takes `Authorization: Bearer <access token>` instead of `x-api-key`. The request acts as the token's user, inside that user's organization. An expired, revoked or unknown token gets a 401 with `The access token has expired`, `The access token was revoked` or `The access token is not valid`. The rate limit is the same as for an API key (5 a second), counted per token. When `x-api-key` is sent, it is used exactly as before and the `Authorization` header is ignored.
+
+### Profiles
+
+Profiles are config objects in `src/oauth/profiles.ts`.
+
+| Profile      | Behaviour                                                                                                                                                                                                                                                                                                                                                                        |
+| ------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `standard`   | RFC 6749. JSON `access_token`, `token_type: "Bearer"`, `expires_in`, `refresh_token`, `scope`. Refresh returns the same refresh token.                                                                                                                                                                                                                                           |
+| `rotating`   | Like `standard`, but each refresh returns a new refresh token and the old one answers `invalid_grant`.                                                                                                                                                                                                                                                                           |
+| `google`     | A `refresh_token` only when `authorize` had `access_type=offline`, and then only on the first consent for a client + user, unless `authorize` had `prompt=consent` (or the earlier refresh token was revoked). Refresh responses have no `refresh_token`; the old one keeps working. No `id_token`.                                                                              |
+| `salesforce` | Adds `instance_url` (this server's base URL), `id`, `issued_at` (epoch ms) and `signature` (base64 HMAC-SHA256 of `id + issued_at`, keyed with the client secret). No `expires_in`. Refresh responses have no `refresh_token`.                                                                                                                                                   |
+| `microsoft`  | Tenant in the path: `/oauth/microsoft/<tenant>/authorize` and `/token`. A code is only good at its own tenant. Adds `ext_expires_in`. Each refresh returns a new refresh token; the old one keeps working.                                                                                                                                                                       |
+| `quickbooks` | Callback adds `realmId` (the user's organization id). Rotating refresh tokens that expire after 101 days; `x_refresh_token_expires_in: 8726400`; `token_type: "bearer"`. Client credentials by HTTP Basic only.                                                                                                                                                                  |
+| `slack`      | `{ ok: true, access_token, token_type: "bot", scope, bot_user_id, app_id, team: { id, name }, authed_user: { id, scope, access_token, token_type: "user" }, expires_in, refresh_token }`. Rotating refresh tokens. Errors are `{ ok: false, error }` with HTTP 200 (`invalid_code`, `invalid_refresh_token`, `invalid_client_id`). Revoke answers `{ ok: true, revoked: true }`. |
+| `github`     | Token response is form-encoded unless `Accept: application/json`. Adds `refresh_token_expires_in`; refresh tokens expire after about 6 months. Rotating refresh tokens. Errors come with HTTP 200 (`bad_verification_code`, `bad_refresh_token`, `incorrect_client_credentials`).                                                                                                |
+| `expires_at` | Like `standard`, with an absolute `expires_at` (ISO 8601) instead of `expires_in`.                                                                                                                                                                                                                                                                                               |
+
+### Client options
+
+Set them in `options` when you register the client.
+
+| Option                                   | Effect                                                                                                                                                               |
+| ---------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ttl-N`                                  | Access token life in seconds, 1 to 31536000. Default 300.                                                                                                            |
+| `fail-refresh-after-N`                   | The refresh grant works N times for each authorization (each consent), then answers `invalid_grant`.                                                                 |
+| `token-429`, `token-500`                 | Every token endpoint call by this client answers that status (`Retry-After: 1` on 429).                                                                              |
+| `token-429-every-N`, `token-500-every-N` | Every Nth token endpoint call by this client (calls N, 2N, 3N, ...) answers that status.                                                                             |
+| `reuse-revokes`                          | On a rotating profile, playing a used refresh token again revokes the whole authorization, as RFC 9700 recommends. Without it, the replay only gets `invalid_grant`. |
+
+An unknown option, a bad number or the same option twice gets a 400 at registration. A forced 429 or 500 comes before the grant is read, so it never uses up a code or a refresh token. The token call count is kept per client; register a new client to start it again.
+
+### Example Truto integration config
+
+This follows the shape of Truto's own OAuth integration configs (`credentials.oauth2` with simple-oauth2 style `auth` keys). Only the client_id and secret from step 1 are needed:
+
+```json
+{
+  "base_url": "https://truto-test-api.truto.one",
+  "credentials": {
+    "oauth2": {
+      "format": "oauth2",
+      "config": {
+        "client": {
+          "id": "truto-staging__ttl-120__fail-refresh-after-3__Xk3v9QpL2mAa",
+          "secret": "mockoauth_cs_..."
+        },
+        "auth": {
+          "tokenHost": "https://truto-test-api.truto.one",
+          "tokenPath": "/oauth/rotating/token",
+          "authorizeHost": "https://truto-test-api.truto.one",
+          "authorizePath": "/oauth/rotating/authorize",
+          "revokePath": "/oauth/rotating/revoke"
+        },
+        "options": { "authorizationMethod": "body" },
+        "scope": ["read", "write"]
+      }
+    }
+  },
+  "authorization": {
+    "format": "bearer",
+    "config": { "value": "{{oauth.token.access_token}}" }
+  }
+}
+```
+
+The same in plain words:
+
+- Authorization URL: `https://truto-test-api.truto.one/oauth/<profile>/authorize`
+- Token URL: `https://truto-test-api.truto.one/oauth/<profile>/token`
+- Client id and secret: from `POST /oauth/clients`
+- Scopes: any; they are echoed back as `scope`
+- API base URL: `https://truto-test-api.truto.one`, with the access token as a Bearer token
+
+### Run the tests
+
+```bash
+bun run test
+```
+
+The tests use a temporary SQLite database (`DATABASE_PATH`, set in `src/testSetup.ts`), never `ticketing.db`.

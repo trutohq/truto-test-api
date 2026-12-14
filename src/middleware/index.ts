@@ -4,19 +4,50 @@ import db from '../config/database'
 import { RateLimit } from '../types'
 import { UsersService } from '../users/usersService'
 import { ApiKeyService } from '../apiKeys/apiKeyService'
+import { OAuthService } from '../oauth/oauthService'
+import { accessTokenProblem, bearerToken } from '../oauth/oauthRouter'
 
 // Rate limiting configuration
 const RATE_LIMIT = 5 // requests per second
 const usersService = new UsersService(db)
 const apiKeyService = new ApiKeyService(db)
+const oauthService = new OAuthService(db)
+
+// The mock OAuth provider authenticates its own callers (client credentials,
+// codes, tokens) and rate limits them itself. Client registration
+// (/oauth/clients) is the exception: it takes an API key like the sandbox API.
+function isOAuthPath(path: string) {
+  if (path === '/oauth/clients' || path.startsWith('/oauth/clients/')) {
+    return false
+  }
+  return path === '/oauth' || path.startsWith('/oauth/')
+}
+
+// Rate limit for a caller that sent a Bearer access token from the mock OAuth
+// provider instead of an API key: the same limit, counted per token.
+function bearerRateLimit(c: Context, token: string) {
+  const hit = oauthService.hitRateLimit(`bearer:${token}`, RATE_LIMIT)
+  if (!hit) {
+    throw new HTTPException(429, { message: 'Rate limit exceeded' })
+  }
+  c.header('x-ratelimit-limit', RATE_LIMIT.toString())
+  c.header('x-ratelimit-remaining', (RATE_LIMIT - hit.count).toString())
+  c.header('x-ratelimit-reset', hit.resetTime.toString())
+}
 
 export async function rateLimit(c: Context, next: Next) {
-  if (c.req.path === '/') {
+  if (c.req.path === '/' || isOAuthPath(c.req.path)) {
     await next()
     return
   }
   const apiKey = c.req.header('x-api-key')
   if (!apiKey) {
+    const token = c.get('oauthAccessToken') as string | undefined
+    if (token) {
+      bearerRateLimit(c, token)
+      await next()
+      return
+    }
     throw new HTTPException(401, { message: 'API key is required' })
   }
 
@@ -79,13 +110,32 @@ export async function rateLimit(c: Context, next: Next) {
 }
 
 export async function authenticate(c: Context, next: Next) {
-  if (c.req.path === '/') {
+  if (c.req.path === '/' || isOAuthPath(c.req.path)) {
     await next()
     return
   }
   const apiKey = c.req.header('x-api-key')
   if (!apiKey) {
-    throw new HTTPException(401, { message: 'API key is required' })
+    // No API key: accept an access token from the mock OAuth provider
+    // (src/oauth), resolved to the sandbox user it was issued for.
+    const token = bearerToken(c.req.header('authorization'))
+    if (!token) {
+      throw new HTTPException(401, { message: 'API key is required' })
+    }
+    const check = oauthService.checkAccessToken(token)
+    if (check.status !== 'valid') {
+      throw new HTTPException(401, {
+        message: accessTokenProblem(check.status),
+      })
+    }
+    const user = await usersService.getById(check.grant.user_id)
+    if (!user) {
+      throw new HTTPException(401, { message: 'User not found' })
+    }
+    c.set('user', user)
+    c.set('oauthAccessToken', token)
+    await next()
+    return
   }
 
   // Find user by API key

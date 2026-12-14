@@ -363,6 +363,126 @@ export function runMigrations() {
   db.run(
     `CREATE INDEX IF NOT EXISTS idx_attachments_organization_id ON attachments(organization_id)`,
   )
+
+  runOAuthMigrations()
+}
+
+/**
+ * Tables of the mock OAuth 2.0 provider (src/oauth). Times the provider
+ * compares (`*_at_ms`) are epoch milliseconds, so expiry checks are plain
+ * integer comparisons.
+ */
+function runOAuthMigrations() {
+  // The first version of this table (commit 9b0f88c, never deployed) kept
+  // unregistered clients pinned by their first secret. Those clients are not
+  // valid any more, so a table of that shape is replaced.
+  if (
+    tableExists('oauth_clients') &&
+    !tableColumns('oauth_clients').has('organization_id')
+  ) {
+    db.run(`DROP TABLE oauth_clients`)
+  }
+
+  // Clients are registered with POST /oauth/clients (x-api-key) and belong to
+  // the organization and user of that key. Only a hash of the secret is kept.
+  // `options` holds the client options joined with "__"; `redirect_uris` is
+  // a JSON array (empty: any https:// or local http:// URL).
+  db.run(`
+    CREATE TABLE IF NOT EXISTS oauth_clients (
+      client_id TEXT PRIMARY KEY,
+      client_secret_hash TEXT NOT NULL,
+      name TEXT NOT NULL,
+      options TEXT NOT NULL DEFAULT '',
+      redirect_uris TEXT NOT NULL DEFAULT '[]',
+      organization_id INTEGER NOT NULL,
+      user_id INTEGER NOT NULL,
+      token_calls INTEGER NOT NULL DEFAULT 0,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      FOREIGN KEY (organization_id) REFERENCES organizations(id) ON DELETE CASCADE,
+      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    )
+  `)
+  db.run(
+    `CREATE INDEX IF NOT EXISTS idx_oauth_clients_user_id ON oauth_clients(user_id)`,
+  )
+
+  // One grant per approved consent (or client_credentials call). Refresh
+  // counting and revocation work per grant.
+  db.run(`
+    CREATE TABLE IF NOT EXISTS oauth_grants (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      profile TEXT NOT NULL,
+      tenant TEXT,
+      client_id TEXT NOT NULL,
+      user_id INTEGER NOT NULL,
+      scope TEXT NOT NULL DEFAULT '',
+      refresh_count INTEGER NOT NULL DEFAULT 0,
+      revoked_at_ms INTEGER,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    )
+  `)
+
+  db.run(`
+    CREATE TABLE IF NOT EXISTS oauth_codes (
+      code TEXT PRIMARY KEY,
+      grant_id INTEGER NOT NULL,
+      redirect_uri TEXT NOT NULL,
+      code_challenge TEXT,
+      code_challenge_method TEXT,
+      prompt_consent INTEGER NOT NULL DEFAULT 0,
+      access_type_offline INTEGER NOT NULL DEFAULT 0,
+      expires_at_ms INTEGER NOT NULL,
+      used_at_ms INTEGER,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      FOREIGN KEY (grant_id) REFERENCES oauth_grants(id) ON DELETE CASCADE
+    )
+  `)
+
+  addColumnIfMissing(
+    'oauth_codes',
+    'access_type_offline',
+    'INTEGER NOT NULL DEFAULT 0',
+  )
+
+  // Access and refresh tokens. `kind` is 'access' or 'refresh'.
+  db.run(`
+    CREATE TABLE IF NOT EXISTS oauth_tokens (
+      token TEXT PRIMARY KEY,
+      kind TEXT NOT NULL CHECK(kind IN ('access', 'refresh')),
+      grant_id INTEGER NOT NULL,
+      expires_at_ms INTEGER,
+      revoked_at_ms INTEGER,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      FOREIGN KEY (grant_id) REFERENCES oauth_grants(id) ON DELETE CASCADE
+    )
+  `)
+  db.run(
+    `CREATE INDEX IF NOT EXISTS idx_oauth_tokens_grant_id ON oauth_tokens(grant_id)`,
+  )
+  db.run(
+    `CREATE INDEX IF NOT EXISTS idx_oauth_grants_client_user ON oauth_grants(client_id, user_id)`,
+  )
+
+  // Rate limit counters for callers without an API key (OAuth endpoints and
+  // Bearer access). Separate from rate_limits, whose key must be an API key.
+  // `key` is a SHA-256 hash of the caller's key, so its size is fixed.
+  db.run(`
+    CREATE TABLE IF NOT EXISTS oauth_rate_limits (
+      key TEXT PRIMARY KEY,
+      count INTEGER NOT NULL DEFAULT 0,
+      reset_time INTEGER NOT NULL,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    )
+  `)
+  db.run(
+    `CREATE INDEX IF NOT EXISTS idx_oauth_rate_limits_reset_time ON oauth_rate_limits(reset_time)`,
+  )
 }
 
 export default runMigrations
