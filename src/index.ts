@@ -15,6 +15,7 @@ import testStatusCodeRouter from './test-status-code/testStatusCodeRouter'
 import fileRouter from './files/fileRouter'
 import ssoAppsRouter from './sso/ssoAppsRouter'
 import oauthRouter from './oauth/oauthRouter'
+import loadVendorRouter from './load-vendor/loadVendorRouter'
 import * as path from 'node:path'
 
 // Ensure the schema is up to date on boot (idempotent; preserves existing data)
@@ -101,6 +102,9 @@ app.route('/sso-apps', ssoAppsRouter)
 
 // Mount the mock OAuth 2.0 provider (exempt from x-api-key; see src/oauth)
 app.route('/oauth', oauthRouter)
+
+// Mount the stand-in vendor for load tests (no rate limit; see src/load-vendor)
+app.route('/load-vendor', loadVendorRouter)
 
 // Start the server
 const port = process.env.PORT || 3000

@@ -334,6 +334,23 @@ filter, and exposes a single-grant `GET /sso-apps/:id`, for direct proxy testing
 - Native / anonymous flags and scopes are synthetic and stable; they do not
   change unless you re-seed.
 
+## Load test vendor
+
+`/load-vendor` is a stand-in vendor for load tests of a Truto deployment: sync jobs that read many pages at the same moment, refusals whose body arrives slowly, and webhook deliveries. Everything is test data in memory. A run ends 2 hours after it was made, or when the server restarts.
+
+These calls do not count toward the API key's rate limit.
+
+| Call                                                         | What it does                                                                                         |
+| ------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------- |
+| `POST /load-vendor/runs`                                     | Makes a run (5 at most) and answers its `id`.                                                        |
+| `GET /load-vendor/runs/<run>/items?item=1&page=1&mode=clean` | Page 1 has 100 rows, page 2 has 50, later pages none.                                                |
+| `GET /load-vendor/runs/<run>/items/<item>?mode=clean`        | One row.                                                                                             |
+| `POST /load-vendor/runs/<run>/hooks/<tag>`                   | Records a Truto webhook. No API key: the run's random `id` lets it in, so keep the `id` to yourself. |
+| `GET /load-vendor/runs/<run>/stats`                          | Calls, statuses, callers that left early, and the rows each webhook tag received.                    |
+| `DELETE /load-vendor/runs/<run>`                             | Deletes the run.                                                                                     |
+
+`mode=err` refuses items by their last digit: 3 gets a 403 at once, 6 a 403 whose 64 KB body takes about 3 seconds, 9 a 403 with an HTML body. `mode=limit` answers the first call for an item that ends in 5 with a 429.
+
 ## OAuth provider testing
 
 The server has a mock OAuth 2.0 authorization server at `/oauth`. Point a Truto integration at it to connect OAuth accounts in staging, where real vendors refuse staging's redirect URL.
