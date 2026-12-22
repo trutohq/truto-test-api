@@ -6,6 +6,10 @@ import { UsersService } from '../users/usersService'
 import { ApiKeyService } from '../apiKeys/apiKeyService'
 import { OAuthService } from '../oauth/oauthService'
 import { accessTokenProblem, bearerToken } from '../oauth/oauthRouter'
+import {
+  isLoadVendorHook,
+  isLoadVendorPath,
+} from '../load-vendor/loadVendorRouter'
 
 // Rate limiting configuration
 const RATE_LIMIT = 5 // requests per second
@@ -36,7 +40,11 @@ function bearerRateLimit(c: Context, token: string) {
 }
 
 export async function rateLimit(c: Context, next: Next) {
-  if (c.req.path === '/' || isOAuthPath(c.req.path)) {
+  if (
+    c.req.path === '/' ||
+    isOAuthPath(c.req.path) ||
+    isLoadVendorPath(c.req.path)
+  ) {
     await next()
     return
   }
@@ -110,7 +118,11 @@ export async function rateLimit(c: Context, next: Next) {
 }
 
 export async function authenticate(c: Context, next: Next) {
-  if (c.req.path === '/' || isOAuthPath(c.req.path)) {
+  if (
+    c.req.path === '/' ||
+    isOAuthPath(c.req.path) ||
+    isLoadVendorHook(c.req.method, c.req.path)
+  ) {
     await next()
     return
   }
