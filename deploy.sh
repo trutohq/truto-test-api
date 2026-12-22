@@ -142,9 +142,14 @@ ssh ${REMOTE_USER}@${REMOTE_HOST} "
 
 # Step 6: Setup service and permissions
 echo "Setting up service and permissions..."
+# Replace the service file only when it changed: every write under /etc/systemd
+# raises a security alert (SecurityPersistenceChange) for the server.
 ssh ${REMOTE_USER}@${REMOTE_HOST} "
-    sudo mv /tmp/truto-api.service /etc/systemd/system/ && \
-    sudo systemctl daemon-reload && \
+    if sudo cmp -s /tmp/truto-api.service /etc/systemd/system/truto-api.service; then
+        rm -f /tmp/truto-api.service
+    else
+        sudo mv /tmp/truto-api.service /etc/systemd/system/ && sudo systemctl daemon-reload
+    fi && \
     sudo setcap 'cap_net_bind_service=+eip' ${REMOTE_APP_DIR}/${BINARY_NAME} && \
     sudo systemctl restart systemd-journald
 "
