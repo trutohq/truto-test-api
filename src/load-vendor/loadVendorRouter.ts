@@ -27,7 +27,7 @@ import { ContentfulStatusCode } from 'hono/utils/http-status'
 //             page 1 with a 429 and Retry-After: 1.
 
 export const MAX_RUNS = 5
-export const MAX_TAGS = 20
+export const MAX_TAGS = 60
 export const MAX_ROW_IDS = 500_000
 export const RUN_TTL_MS = 2 * 60 * 60 * 1000
 const MAX_HOOK_BYTES = 10 * 1024 * 1024
