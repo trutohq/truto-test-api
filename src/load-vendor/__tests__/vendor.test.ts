@@ -278,6 +278,26 @@ describe('the vendor', () => {
     expect((await run.stats()).hooks).toBe(0)
   })
 
+  test('refuses and counts a call below a refusing address too', async () => {
+    const run = await open()
+    // An OTLP sender posts to <address>/v1/logs.
+    for (const [path, method, status] of [
+      ['/obs503/a', 'POST', 503],
+      ['/obs503/a/v1/logs', 'POST', 503],
+      ['/obs503/a/bucket/key.gz', 'PUT', 503],
+      ['/hook500/b', 'POST', 500],
+      ['/hook500/b/c', 'POST', 500],
+      ['/slack/s/x', 'POST', 200],
+    ] as const) {
+      const res = await run.noKey(path, { method, body: '{}' })
+      expect([path, res.status]).toEqual([path, status])
+    }
+    const { tags } = await run.stats()
+    expect(tags.a.attempts).toBe(3)
+    expect(tags.b.attempts).toBe(2)
+    expect(tags.s.posts).toHaveLength(1)
+  })
+
   test('says so when a run has too many tags, and still counts the known ones', async () => {
     const run = await open()
     const hook = (tag: string) =>
