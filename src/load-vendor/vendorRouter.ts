@@ -30,7 +30,7 @@ import { MultipartPart, multipartReader } from './multipartReader'
 //   POST /oauth/token                              refresh_token grant
 //   POST /hook[/<tag>]                             a webhook, JSON or multipart
 //   POST /hook500/<tag>                            always 500
-//   POST /obs503/<tag>, PUT /obs503/<tag>/...      always 503, Retry-After: 1
+//   POST, PUT /obs503/<tag>[/...]                  always 503, Retry-After: 1
 //   PUT  /s3/<bucket>/<key>                        size, sha256, gzip lines
 //   GET  /s3/<bucket>                              an empty bucket listing
 //   POST /slack/<tag>                              keeps the last 10 posts
@@ -547,10 +547,11 @@ const refused503 = async (c: Context<VendorEnv>) => {
   noteAttempt(c.get('vendor'), c.req.param('tag') as string)
   return c.json({ error: 'unavailable' }, 503, { 'retry-after': '1' })
 }
-vendor.post('/obs503/:tag', refused503)
+// An OTLP sender adds /v1/logs to the address it was given.
+vendor.post('/obs503/:tag/*', refused503)
 vendor.put('/obs503/:tag/*', refused503)
 
-vendor.post('/hook500/:tag', async (c) => {
+vendor.post('/hook500/:tag/*', async (c) => {
   await readParts(c)
   countPath(c)
   noteAttempt(c.get('vendor'), c.req.param('tag'))
@@ -605,7 +606,7 @@ function parseJson(body: Buffer): any {
   }
 }
 
-vendor.post('/slack/:tag', async (c) => {
+vendor.post('/slack/:tag/*', async (c) => {
   const body = await readBody(c)
   countPath(c)
   const tag = tagOf(c.get('vendor'), c.req.param('tag'))
