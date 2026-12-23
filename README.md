@@ -351,6 +351,20 @@ These calls do not count toward the API key's rate limit.
 
 `mode=err` refuses items by their last digit: 3 gets a 403 at once, 6 a 403 whose 64 KB body takes about 3 seconds, 9 a 403 with an HTML body. `mode=limit` answers the first call for an item that ends in 5 with a 429.
 
+### A whole vendor
+
+`/load-vendor/vendors` is a stand-in for a whole vendor, for end-to-end tests: a paged list, binary files, an OAuth token endpoint, a webhook receiver, an S3-like store, a Slack-like webhook, and endpoints that always refuse. It counts what it receives, so a test can check what was delivered.
+
+| Call                                  | What it does                                                                                                                                 |
+| ------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
+| `POST /load-vendor/vendors`           | Makes a run (3 at most) and answers its `id` and `vendor_key`. Optional body: `name`, `total`, `delay_ms`, `file_bytes`, `large_file_bytes`. |
+| `GET /load-vendor/vendors`            | Your organization's open runs: name, start and last call.                                                                                    |
+| `GET /load-vendor/vendors/<id>/stats` | What the run received.                                                                                                                       |
+| `DELETE /load-vendor/vendors/<id>`    | Ends the run.                                                                                                                                |
+| `/load-vendor/vendors/<id>/v/...`     | The vendor itself. It takes the run's `vendor_key`, not your API key. The routes are listed at the top of `src/load-vendor/vendorRouter.ts`. |
+
+A run ends 2 hours after its last call, 12 hours after it was made, or when the server restarts. Webhooks, S3 uploads and Slack posts are let in by the run's random `id` alone, so keep it to yourself. A body can have 32 MB at most (413), and a run that passes one of its limits gets a 400.
+
 ## OAuth provider testing
 
 The server has a mock OAuth 2.0 authorization server at `/oauth`. Point a Truto integration at it to connect OAuth accounts in staging, where real vendors refuse staging's redirect URL.

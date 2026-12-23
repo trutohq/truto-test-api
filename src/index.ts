@@ -16,6 +16,7 @@ import fileRouter from './files/fileRouter'
 import ssoAppsRouter from './sso/ssoAppsRouter'
 import oauthRouter from './oauth/oauthRouter'
 import loadVendorRouter from './load-vendor/loadVendorRouter'
+import vendorRouter from './load-vendor/vendorRouter'
 import * as path from 'node:path'
 
 // Ensure the schema is up to date on boot (idempotent; preserves existing data)
@@ -105,6 +106,7 @@ app.route('/oauth', oauthRouter)
 
 // Mount the stand-in vendor for load tests (no rate limit; see src/load-vendor)
 app.route('/load-vendor', loadVendorRouter)
+app.route('/load-vendor/vendors', vendorRouter)
 
 // Start the server
 const port = process.env.PORT || 3000

@@ -10,6 +10,7 @@ import {
   isLoadVendorHook,
   isLoadVendorPath,
 } from '../load-vendor/loadVendorRouter'
+import { isVendorCall } from '../load-vendor/vendorRouter'
 
 // Rate limiting configuration
 const RATE_LIMIT = 5 // requests per second
@@ -121,7 +122,8 @@ export async function authenticate(c: Context, next: Next) {
   if (
     c.req.path === '/' ||
     isOAuthPath(c.req.path) ||
-    isLoadVendorHook(c.req.method, c.req.path)
+    isLoadVendorHook(c.req.method, c.req.path) ||
+    isVendorCall(c.req.path)
   ) {
     await next()
     return
