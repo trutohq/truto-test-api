@@ -3,6 +3,7 @@ import { createGunzip } from 'node:zlib'
 import { Context, Hono } from 'hono'
 import { HTTPException } from 'hono/http-exception'
 import { User } from '../types'
+import { MultipartPart, multipartReader } from './multipartReader'
 
 // A stand-in for a whole third-party vendor, for end-to-end tests of a Truto
 // deployment: a paged list, binary files, an OAuth token endpoint, a webhook
@@ -623,41 +624,28 @@ function keepFiles(list: ReceivedFile[], received: ReceivedFile[]) {
   list.push(...received)
 }
 
-async function multipartHook(
+function multipartHook(
   v: Vendor,
   tagName: string | undefined,
   shape: HookShape,
-  type: string,
-  body: Buffer,
+  read: ReturnType<ReturnType<typeof multipartReader>['end']>,
 ) {
-  let form: FormData | undefined
-  try {
-    form = await new Response(body as unknown as ArrayBuffer, {
-      headers: { 'content-type': type },
-    }).formData()
-  } catch {
-    refuse(400, 'The multipart body cannot be read')
+  if ('tooMany' in read) refuse(400, `At most ${MAX_NAMES} form parts`)
+  if ('problem' in read) {
+    refuse(400, `The multipart body cannot be read: ${read.problem}`)
   }
-  const parts = [...(form as any).entries()] as [string, string | File][]
-  if (parts.length > MAX_NAMES) refuse(400, `At most ${MAX_NAMES} form parts`)
-  const names = parts.map(([name]) => name.slice(0, 200))
+  const { parts } = read as { parts: MultipartPart[] }
   const received: ReceivedFile[] = []
   const values: Record<string, string> = dict()
-  for (const [i, [, part]] of parts.entries()) {
-    if (typeof part === 'string') {
-      // Short text parts only (test data).
-      if (Buffer.byteLength(part) <= 200) values[names[i]] = part
-      continue
+  for (const part of parts) {
+    const name = part.name.slice(0, 200)
+    if ('filename' in part) {
+      received.push({ ...part, name, filename: part.filename.slice(0, 200) })
+    } else if (part.value !== null) {
+      values[name] = part.value // short text parts only (test data)
     }
-    const data = new Uint8Array(await part.arrayBuffer())
-    received.push({
-      name: names[i],
-      filename: part.name.slice(0, 200),
-      bytes: data.length,
-      sha256: sha256(data),
-    })
   }
-  shape.parts = names.slice(0, 40)
+  shape.parts = parts.slice(0, 40).map((part) => part.name.slice(0, 200))
   shape.values = values
   const multipart = (v.stats.hook_multipart ??= [])
   if (multipart.length >= MAX_FILES) {
@@ -719,20 +707,24 @@ function jsonHook(v: Vendor, tagName: string | undefined, body: Buffer) {
 vendor.post('/hook/:tag?', async (c) => {
   const v = c.get('vendor')
   const type = c.req.header('content-type') ?? ''
-  const body = await readBody(c)
+  // A file part is hashed as it arrives; only a JSON webhook is kept whole.
+  const form = type.toLowerCase().startsWith('multipart/')
+    ? multipartReader(type, MAX_NAMES)
+    : null
+  const json: Uint8Array[] = []
+  const bytes = await readParts(c, (part) =>
+    form ? form.write(part) : json.push(part),
+  )
   countPath(c)
   // The last 20 webhooks' shapes, to diagnose a delivery (no bodies).
   const shape: HookShape = {
     content_type: type.split(';')[0].slice(0, 200),
-    bytes: body.length,
+    bytes,
   }
   v.stats.hook_shapes = [...v.stats.hook_shapes, shape].slice(-20)
   const tag = c.req.param('tag')
-  if (type.toLowerCase().startsWith('multipart/')) {
-    await multipartHook(v, tag, shape, type, body)
-  } else {
-    jsonHook(v, tag, body)
-  }
+  if (form) multipartHook(v, tag, shape, form.end())
+  else jsonHook(v, tag, Buffer.concat(json))
   return c.json({ ok: true })
 })
 
